@@ -5,19 +5,27 @@ const syncEarning = require("./sync-funding-earning");
 const telegram = require("./telegram");
 const { toTime } = require("./utils");
 const config = require("./config");
+const Strategy = require("./strategy");
+const lendingEvents = require("./lending-events");
+const { createLendingNotifier } = require("./lending-notifier");
+const { startRealtime } = require("./realtime");
 
 const latestCreditMtsByCurrency = new Map();
 const latestCreditIdsAtMtsByCurrency = new Map();
 const latestClosedCreditMtsByCurrency = new Map();
 const latestClosedCreditIdsAtMtsByCurrency = new Map();
-let isCheckingNewLending = false;
-let isSubmittingOffers = false;
+const submitStateByCurrency = new Map();
+let isPollingLending = false;
+let lastLendingPollAt = 0;
 let schedulerStarted = false;
 let submitIntervalId = null;
 let notifyIntervalId = null;
 let syncIntervalId = null;
+let pollTickId = null;
 let lastSyncRunKey = null;
 let isSyncEarning = false;
+let realtime = null;
+let notifier = null;
 
 const enabledCurrencies = () => {
   const list = [];
@@ -46,26 +54,106 @@ function getNotifyIntervalMinutes() {
   return parsed;
 }
 
-async function submitOffersForEnabledCurrencies() {
-  if (isSubmittingOffers) {
+function getRealtimeSettings() {
+  const realtimeConfig = config.Realtime || {};
+  const nonNegative = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  return {
+    enabled: realtimeConfig.ENABLED !== false,
+    debounceMs: nonNegative(realtimeConfig.RESUBMIT_DEBOUNCE_MS, 1500),
+    minIntervalMs: nonNegative(realtimeConfig.MIN_RESUBMIT_INTERVAL_MS, 5000),
+    pollConnectedMinutes: parsePositiveMinutes(
+      realtimeConfig.POLL_MINUTES_CONNECTED,
+      30,
+    ),
+    pollDisconnectedMinutes: parsePositiveMinutes(
+      realtimeConfig.POLL_MINUTES_DISCONNECTED,
+      5,
+    ),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Offer submission: periodic + event driven, one run at a time per currency
+// ---------------------------------------------------------------------------
+
+function getSubmitState(ccy) {
+  if (!submitStateByCurrency.has(ccy)) {
+    submitStateByCurrency.set(ccy, {
+      running: false,
+      pending: false,
+      timer: null,
+      lastRunAt: 0,
+    });
+  }
+  return submitStateByCurrency.get(ccy);
+}
+
+async function runSubmit(ccy, reason) {
+  const state = getSubmitState(ccy);
+  if (state.running) {
+    state.pending = true;
     return;
   }
 
-  const currencies = enabledCurrencies();
-  if (currencies.length === 0) {
-    return;
-  }
-
-  isSubmittingOffers = true;
+  clearTimeout(state.timer);
+  state.timer = null;
+  state.running = true;
   try {
-    if (config.LEND?.USD) await checkAndSubmitOffer();
-    if (config.LEND?.USDT) await checkAndSubmitOffer({ ccy: "UST" });
+    if (reason !== "interval") {
+      console.log(`${toTime()}: [${ccy}] Resubmit triggered by ${reason}`);
+    }
+    await checkAndSubmitOffer({ ccy });
   } catch (error) {
-    console.error(`${toTime()}: Failed to submit funding offers`, error);
+    console.error(`${toTime()}: Failed to submit funding offers (${ccy})`, error);
   } finally {
-    isSubmittingOffers = false;
+    state.running = false;
+    state.lastRunAt = Date.now();
+    if (state.pending) {
+      state.pending = false;
+      requestSubmit(ccy, "pending");
+    }
   }
 }
+
+/**
+ * Ask for a resubmit soon. Events arriving within the debounce window are merged,
+ * and runs are at least MIN_RESUBMIT_INTERVAL_MS apart.
+ */
+function requestSubmit(ccy, reason) {
+  if (!enabledCurrencies().includes(ccy)) {
+    return;
+  }
+
+  const state = getSubmitState(ccy);
+  if (state.running) {
+    state.pending = true;
+    return;
+  }
+  if (state.timer) {
+    return; // Already scheduled, this event will be handled by that run
+  }
+
+  const { debounceMs, minIntervalMs } = getRealtimeSettings();
+  const wait = Math.max(
+    debounceMs,
+    state.lastRunAt + minIntervalMs - Date.now(),
+  );
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    runSubmit(ccy, reason);
+  }, wait);
+}
+
+async function submitOffersForEnabledCurrencies(reason = "interval") {
+  await Promise.all(enabledCurrencies().map((ccy) => runSubmit(ccy, reason)));
+}
+
+// ---------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------
 
 function clearSchedulerTimer(timerId) {
   if (timerId) {
@@ -80,7 +168,7 @@ function restartSubmitInterval() {
   const submitMinutes = getSubmitIntervalMinutes();
   const submitMs = Math.max(1000, Math.floor(submitMinutes * 60 * 1000));
   submitIntervalId = setInterval(() => {
-    submitOffersForEnabledCurrencies();
+    submitOffersForEnabledCurrencies("interval");
   }, submitMs);
 
   console.log(
@@ -93,13 +181,14 @@ function restartNotifyInterval() {
 
   const notifyMinutes = getNotifyIntervalMinutes();
   if (notifyMinutes <= 0) {
+    if (notifier) notifier.clear();
     console.log(`${toTime()}: New lending Telegram notification is disabled`);
     return;
   }
 
   const notifyMs = Math.max(1000, Math.floor(notifyMinutes * 60 * 1000));
   notifyIntervalId = setInterval(() => {
-    checkNewLendingAndNotify();
+    if (notifier) notifier.flush();
   }, notifyMs);
 
   console.log(
@@ -113,6 +202,50 @@ function restartSyncInterval() {
   syncIntervalId = setInterval(() => {
     runScheduledSyncEarning();
   }, 30000);
+}
+
+/**
+ * Lending polling is the fallback detector: every POLL_MINUTES_DISCONNECTED while the
+ * WebSocket is down, and every POLL_MINUTES_CONNECTED as a reconciliation otherwise.
+ */
+function restartLendingPollTick() {
+  pollTickId = clearSchedulerTimer(pollTickId);
+  pollTickId = setInterval(() => {
+    const settings = getRealtimeSettings();
+    const connected = Boolean(realtime && realtime.isConnected());
+    const minutes = connected
+      ? settings.pollConnectedMinutes
+      : settings.pollDisconnectedMinutes;
+    if (Date.now() - lastLendingPollAt >= minutes * 60 * 1000) {
+      pollLendingEvents();
+    }
+  }, 60 * 1000);
+}
+
+function restartRealtime() {
+  const settings = getRealtimeSettings();
+
+  if (!settings.enabled) {
+    if (realtime) {
+      realtime.stop();
+      realtime = null;
+      console.log(`${toTime()}: Realtime WebSocket disabled, polling only`);
+    }
+    return;
+  }
+
+  if (realtime) {
+    return;
+  }
+
+  realtime = startRealtime({
+    apiKey: config.API_KEY,
+    apiSecret: config.API_SECRET,
+    nextNonce: bitfinex.nextNonce,
+    runExclusive: bitfinex.runExclusive,
+    enabledCurrencies,
+    getMinToLend: Strategy.getMinToLend,
+  });
 }
 
 async function runScheduledSyncEarning() {
@@ -150,15 +283,20 @@ function rebuildDynamicSchedulers() {
   restartNotifyInterval();
 }
 
-async function checkNewLendingAndNotify() {
-  if (isCheckingNewLending) {
+// ---------------------------------------------------------------------------
+// Fallback detection by REST polling (emits the same events as the WebSocket)
+// ---------------------------------------------------------------------------
+
+async function pollLendingEvents() {
+  if (isPollingLending) {
     return;
   }
 
-  isCheckingNewLending = true;
+  isPollingLending = true;
+  lastLendingPollAt = Date.now();
   const currencies = enabledCurrencies();
   if (currencies.length === 0) {
-    isCheckingNewLending = false;
+    isPollingLending = false;
     return;
   }
 
@@ -257,48 +395,67 @@ async function checkNewLendingAndNotify() {
       }
 
       if (newCredits.length > 0) {
-        if (typeof checkAndSubmitOffer.onNewLendingFilled === "function") {
-          checkAndSubmitOffer.onNewLendingFilled({
-            ccy,
-            fillCount: newCredits.length,
-          });
-        }
+        lendingEvents.emitFilled({
+          ccy,
+          source: "poll",
+          loans: newCredits.map((credit) => ({
+            id: credit.id,
+            amount: credit.amount,
+            rate: credit.rate,
+            period: credit.period,
+            time: credit.mtsCreate,
+          })),
+        });
+      }
 
-        const newLoans = newCredits.map((credit) => ({
-          id: credit.id,
-          amount: credit.amount,
-          rate: credit.rate,
-          period: credit.period,
-          time: credit.mtsCreate,
-        }));
-        const closedLoans = newClosedCredits.map((credit) => ({
-          id: credit.id,
-          amount: credit.amount,
-          rate: credit.rate,
-          period: credit.period,
-          time: credit.time,
-          status: credit.status,
-          durationMs: credit.durationMs,
-        }));
-        await telegram.notifyNewLending({ ccy, loans: newLoans, closedLoans });
-      } else if (newClosedCredits.length > 0) {
-        const closedLoans = newClosedCredits.map((credit) => ({
-          id: credit.id,
-          amount: credit.amount,
-          rate: credit.rate,
-          period: credit.period,
-          time: credit.time,
-          status: credit.status,
-          durationMs: credit.durationMs,
-        }));
-        await telegram.notifyNewLending({ ccy, loans: [], closedLoans });
+      if (newClosedCredits.length > 0) {
+        lendingEvents.emitClosed({
+          ccy,
+          source: "poll",
+          closedLoans: newClosedCredits.map((credit) => ({
+            id: credit.id,
+            amount: credit.amount,
+            rate: credit.rate,
+            period: credit.period,
+            time: credit.time,
+            status: credit.status,
+            durationMs: credit.durationMs,
+          })),
+        });
       }
     }
   } catch (error) {
-    console.error(`${toTime()}: Failed to check new lending`, error);
+    console.error(`${toTime()}: Failed to poll lending events`, error);
   } finally {
-    isCheckingNewLending = false;
+    isPollingLending = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+
+function attachEventHandlers() {
+  // Auto-reduce recovery reacts to fills directly, independent of Telegram settings
+  lendingEvents.on("lending:filled", ({ ccy, loans }) => {
+    if (typeof checkAndSubmitOffer.onNewLendingFilled === "function") {
+      checkAndSubmitOffer.onNewLendingFilled({ ccy, fillCount: loans.length });
+    }
+    requestSubmit(ccy, "filled");
+  });
+
+  lendingEvents.on("lending:closed", ({ ccy }) => {
+    requestSubmit(ccy, "closed");
+  });
+
+  lendingEvents.on("funds:changed", ({ ccy, reason }) => {
+    requestSubmit(ccy, reason);
+  });
+
+  notifier = createLendingNotifier({
+    notify: (payload) => telegram.notifyNewLending(payload),
+    isEnabled: () => getNotifyIntervalMinutes() > 0,
+  });
 }
 
 module.exports = () => {
@@ -309,13 +466,13 @@ module.exports = () => {
   schedulerStarted = true;
   console.log("start scheduler");
 
+  attachEventHandlers();
   rebuildDynamicSchedulers();
   restartSyncInterval();
-  submitOffersForEnabledCurrencies();
-
-  if (getNotifyIntervalMinutes() > 0) {
-    checkNewLendingAndNotify();
-  }
+  restartLendingPollTick();
+  submitOffersForEnabledCurrencies("startup");
+  pollLendingEvents();
+  restartRealtime();
 
   if (typeof config.onCustomConfigReload === "function") {
     config.onCustomConfigReload(({ changes }) => {
@@ -331,14 +488,13 @@ module.exports = () => {
 
       if (shouldRestartDynamicSchedulers) {
         rebuildDynamicSchedulers();
+      }
 
-        if (
-          changeSections.includes("LendingNotifyInterval") &&
-          getNotifyIntervalMinutes() > 0
-        ) {
-          checkNewLendingAndNotify();
-        }
+      if (!Array.isArray(changes) || changeSections.includes("Realtime")) {
+        restartRealtime();
       }
     });
   }
 };
+
+module.exports.requestSubmit = requestSubmit;

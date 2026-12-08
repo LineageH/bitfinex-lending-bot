@@ -33,8 +33,10 @@ function buildPersistentNonceGenerator() {
   };
 }
 
+// One nonce sequence shared by REST requests and the WebSocket auth (same API key)
+const nonceGenerator = buildPersistentNonceGenerator();
+
 function installNonceGenerator() {
-  const nonceGenerator = buildPersistentNonceGenerator();
   const candidatePaths = [];
 
   try {
@@ -187,6 +189,10 @@ async function cancelAllFundingOffers(ccy = DEFAULT_CCY) {
   return await enqueue(() => client.cancelAllFundingOffers({ currency: ccy }));
 }
 
+async function cancelFundingOffer(id) {
+  return await enqueue(() => client.cancelFundingOffer({ id }));
+}
+
 async function submitFundingOffer({
   rate,
   amount,
@@ -249,14 +255,22 @@ async function fetchFRR(ccy = DEFAULT_CCY) {
   return t.frr || 0.00000001; // fallback to a very low rate if FRR is not available
 }
 
+// Run fn while no REST request is in flight (used for the WebSocket auth nonce)
+function runExclusive(fn) {
+  return enqueue(fn);
+}
+
 module.exports = {
   client,
+  nextNonce: () => nonceGenerator(),
+  runExclusive,
   getWallet,
   getCurrentLending,
   getCurrentFundingOffers,
   getFundingTrades,
   getFundingCreditHistory,
   cancelAllFundingOffers,
+  cancelFundingOffer,
   submitFundingOffer,
   getFundingBook,
   getFundingEarning,

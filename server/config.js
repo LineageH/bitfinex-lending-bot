@@ -25,6 +25,8 @@ const TRACKED_CONFIG_SECTIONS = [
   "LendingNotifyInterval",
   "Strategy",
   "AutoReduce",
+  "OfferUpdate",
+  "Realtime",
   "Period",
 ];
 let trackedCustomSnapshot = null;

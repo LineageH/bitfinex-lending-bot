@@ -57,6 +57,12 @@ LEND_USDT=true # Lending USDT [true/false]
 
 Optional: you can also set `TELEGRAM_LANGUAGE` in `server/custom-config.js` (for example `"zh-TW"`).
 
+### Offer strategy notes
+
+- **Keep queue position**: offers are no longer cancelled and re-submitted every cycle. An existing offer is kept while its rate stays within `OfferUpdate.RATE_TOLERANCE` of its tier (same period). Only offers that drift too far, or tiers holding much more than their target, are cancelled; free funds are submitted as new offers.
+- **Spike reserve**: `Strategy.splitByRate.SPIKE` keeps `RATIO` of the wallet balance in one high-rate offer (`max(FRR × FRR_MULTIPLIER, MIN_APY)`, `PERIOD` days) to catch funding-rate spikes. Funds already lent at spike rates count toward the reserve, and the reserve is excluded from auto-reduce. Set `ENABLED: false` to turn it off.
+- **Realtime (WebSocket)**: with `Realtime.ENABLED` the bot listens to the authenticated Bitfinex WebSocket (`funding` + `wallet` events). When a borrower repays, interest is paid or an offer is taken, offers are re-submitted within seconds instead of waiting for the next `SubmitTime` cycle. Fills also drive the auto-reduce recovery directly, so it works even with Telegram notifications disabled. `LendingNotifyInterval` now only controls how often the Telegram digest is sent. REST polling remains as a fallback (`POLL_MINUTES_DISCONNECTED`) and a reconciliation (`POLL_MINUTES_CONNECTED`). Requires Node.js 22+ (built-in `WebSocket`).
+
 ## Choose one of the following method to run the bot:
 
 1. Run by PM2 on Linux / MacOS
@@ -98,6 +104,8 @@ pnpm run start
 ```
 
 ## Telegram Bot Commands
+
+The Telegram bot uses a small built-in Bot API client (`server/telegram-client.js`, long polling over `fetch`), so no Telegram library is needed. If `TELEGRAM_BOT_TOKEN` is not set, the lending bot still runs and only Telegram is disabled.
 
 Telegram messages now support English and Traditional Chinese. Set `TELEGRAM_LANGUAGE` to `en` or `zh-TW`.
 

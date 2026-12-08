@@ -3,16 +3,10 @@ const {
   getWallet,
   getCurrentLending,
   getCurrentFundingOffers,
-  cancelAllFundingOffers,
+  cancelFundingOffer,
   submitFundingOffer,
 } = bitfinext;
-const {
-  readableLend,
-  toTime,
-  readableOffer,
-  sleep,
-  asyncForEach,
-} = require("./utils");
+const { readableLend, toTime, readableOffer, sleep } = require("./utils");
 const Stratege = require("./strategy");
 const config = require("./config");
 
@@ -63,6 +57,7 @@ function getAutoReduceFactor({
   balance,
   availableBalance,
   currentOfferAmount,
+  reservedAmount = 0,
 }) {
   const settings = getAutoReduceSettings();
   const AUTO_REDUCE_RATE = settings.enabled;
@@ -78,10 +73,17 @@ function getAutoReduceFactor({
   const MIN_TO_LEND = settings.minToLend;
 
   const shouldHaveUnfilledRatio = Math.max(0, 1 - AUTO_REDUCE_UNTIL_FILLED);
-  const unfilledAmount = Math.max(0, availableBalance + currentOfferAmount);
+  // The spike reserve is expected to stay unfilled, so it must not trigger auto-reduce
+  const unfilledAmount = Math.max(
+    0,
+    availableBalance + currentOfferAmount - Math.max(0, reservedAmount),
+  );
   const effectiveUnfilledAmount = Math.max(0, unfilledAmount - MIN_TO_LEND);
   const unfilledRatio = effectiveUnfilledAmount / balance;
-  const lentAmount = Math.max(0, balance - unfilledAmount);
+  const lentAmount = Math.max(
+    0,
+    balance - Math.max(0, availableBalance + currentOfferAmount),
+  );
 
   if (unfilledRatio <= shouldHaveUnfilledRatio) {
     autoReduceStateByCurrency.delete(ccy);
@@ -202,39 +204,214 @@ async function getFundingOffers(
   ); // You can change the strategy here
 }
 
-function toOfferKey(offer) {
-  return [
-    Number(offer.amount || 0).toFixed(0),
-    Number(offer.rate || 0).toFixed(7),
-    Number(offer.period || 0),
-  ].join("|");
+function getOfferUpdateSettings() {
+  const update = config.OfferUpdate || {};
+  return {
+    rateTolerance: clampNumber(
+      toFiniteNumber(update.RATE_TOLERANCE, 0.03),
+      0,
+      0.5,
+    ),
+    amountTolerance: clampNumber(
+      toFiniteNumber(update.AMOUNT_TOLERANCE, 0.2),
+      0,
+      10,
+    ),
+    maxOffersPerLevel: Math.max(
+      1,
+      Math.floor(toFiniteNumber(update.MAX_OFFERS_PER_LEVEL, 3)),
+    ),
+  };
 }
 
-function isSameOrNullOfferSet(currentOffers, targetOffers) {
-  if (targetOffers.length === 0) {
-    return true;
-  }
+function relativeDiff(value, base) {
+  return Math.abs(value - base) / Math.max(Math.abs(base), 1e-12);
+}
 
-  if (currentOffers.length !== targetOffers.length) {
-    return false;
-  }
-
-  const counts = new Map();
-  currentOffers.forEach((offer) => {
-    const key = toOfferKey(offer);
-    counts.set(key, (counts.get(key) || 0) + 1);
+/**
+ * Group target offers into price levels (same rate & period) and work out the
+ * rate tolerance actually used: it is capped below half of the smallest gap
+ * between neighbouring levels, so an offer can never be matched to the wrong tier.
+ */
+function buildTargetLevels(targetOffers, rateTolerance) {
+  const levels = [];
+  targetOffers.forEach((offer) => {
+    const rate = Number(offer.rate);
+    const period = Number(offer.period);
+    const amount = Math.abs(Number(offer.amount) || 0);
+    const existing = levels.find(
+      (level) =>
+        level.period === period && relativeDiff(rate, level.rate) < 1e-9,
+    );
+    if (existing) {
+      existing.target += amount;
+      existing.spike = existing.spike || offer.spike === true;
+      return;
+    }
+    levels.push({
+      rate,
+      period,
+      ccy: offer.ccy,
+      spike: offer.spike === true,
+      target: amount,
+      kept: [],
+    });
   });
 
-  for (const offer of targetOffers) {
-    const key = toOfferKey(offer);
-    const count = counts.get(key) || 0;
-    if (count === 0) {
-      return false;
+  const sortedRates = levels.map((level) => level.rate).sort((a, b) => a - b);
+  let minGap = Infinity;
+  for (let i = 1; i < sortedRates.length; i++) {
+    const gap = relativeDiff(sortedRates[i], sortedRates[i - 1]);
+    if (gap > 1e-9) {
+      minGap = Math.min(minGap, gap);
     }
-    counts.set(key, count - 1);
   }
 
-  return true;
+  return {
+    levels,
+    effectiveRateTolerance: Math.min(rateTolerance, minGap * 0.45),
+  };
+}
+
+/**
+ * Diff current offers against the target offers.
+ * - Offers whose rate is close enough to a target level (same period) are kept,
+ *   so they keep their place in the funding book queue.
+ * - Offers that match no level, or levels that are heavily over-allocated, are cancelled.
+ * Returns the levels (with `need` = amount still to submit) and the offers to cancel.
+ */
+function planOfferUpdates(
+  currentOffers,
+  targetOffers,
+  { settings, minToLend, availableBalance = 0 },
+) {
+  const { levels, effectiveRateTolerance } = buildTargetLevels(
+    targetOffers,
+    settings.rateTolerance,
+  );
+  const toCancel = [];
+
+  currentOffers.forEach((offer) => {
+    const rate = Number(offer.rate);
+    const period = Number(offer.period);
+    let best = null;
+    let bestDiff = Infinity;
+    levels.forEach((level) => {
+      if (level.period !== period) return;
+      const diff = relativeDiff(rate, level.rate);
+      if (diff <= effectiveRateTolerance && diff < bestDiff) {
+        best = level;
+        bestDiff = diff;
+      }
+    });
+
+    if (best) {
+      best.kept.push(offer);
+    } else {
+      toCancel.push(offer);
+    }
+  });
+
+  levels.forEach((level) => {
+    const keptAmount = level.kept.reduce(
+      (sum, offer) => sum + Math.abs(Number(offer.amount) || 0),
+      0,
+    );
+    const overAmount = keptAmount - level.target;
+    const overLimit = Math.max(
+      level.target * settings.amountTolerance,
+      2 * minToLend,
+    );
+
+    if (
+      overAmount > overLimit ||
+      level.kept.length > settings.maxOffersPerLevel
+    ) {
+      // Too much money sitting at this level (e.g. after other tiers got filled),
+      // or too many small offers piled up: merge them back into one offer
+      toCancel.push(...level.kept);
+      level.kept = [];
+      level.need = level.target;
+    } else {
+      level.need = level.target - keptAmount;
+    }
+  });
+
+  // A level that needs one more offer but is already at the offer limit is merged now
+  // (instead of next cycle), but only when there are free funds to actually top it up.
+  const freeEstimate =
+    Math.max(0, Number(availableBalance) || 0) +
+    toCancel.reduce(
+      (sum, offer) => sum + Math.abs(Number(offer.amount) || 0),
+      0,
+    );
+  levels.forEach((level) => {
+    if (
+      freeEstimate >= minToLend &&
+      level.need >= minToLend &&
+      level.kept.length >= settings.maxOffersPerLevel
+    ) {
+      toCancel.push(...level.kept);
+      level.kept = [];
+      level.need = level.target;
+    }
+    level.count = level.kept.length;
+  });
+
+  return { levels, toCancel, effectiveRateTolerance };
+}
+
+/**
+ * Turn the remaining need of each level into new offers within the free budget.
+ * Leftover funds that are too small to fill a level on their own are added to the
+ * level with the largest remaining need (at least MIN_TO_LEND per offer).
+ */
+function allocateNewOffers(levels, budget, minToLend, maxOffersPerLevel = 3) {
+  const submissions = [];
+  let remaining = Math.floor(Math.max(0, budget));
+
+  const push = (level, amount) => {
+    submissions.push({
+      amount,
+      rate: level.rate,
+      period: level.period,
+      ccy: level.ccy,
+      spike: level.spike,
+    });
+    level.need -= amount;
+    level.count = (level.count || 0) + 1;
+    remaining -= amount;
+  };
+
+  levels.forEach((level) => {
+    if (level.need < minToLend || remaining < minToLend) return;
+    let amount = Math.floor(Math.min(level.need, remaining));
+    if (remaining - amount > 0 && remaining - amount < minToLend) {
+      amount = remaining;
+    }
+    if (amount >= minToLend) push(level, amount);
+  });
+
+  const normalLevels = levels.filter((level) => !level.spike);
+  const candidates = normalLevels.length > 0 ? normalLevels : levels;
+  while (remaining >= minToLend && candidates.length > 0) {
+    // Prefer levels that still have room for another offer
+    const withRoom = candidates.filter(
+      (level) => (level.count || 0) < maxOffersPerLevel,
+    );
+    const pool = withRoom.length > 0 ? withRoom : candidates;
+    const level = pool.reduce((best, current) =>
+      current.need > best.need ? current : best,
+    );
+    let amount = Math.floor(Math.max(level.need, minToLend));
+    amount = Math.min(amount, remaining);
+    if (remaining - amount < minToLend) {
+      amount = remaining;
+    }
+    push(level, amount);
+  }
+
+  return submissions;
 }
 
 function printStatus(balance, lending, offers) {
@@ -260,6 +437,70 @@ function printStatus(balance, lending, offers) {
   }
 }
 
+async function syncFundingOffers({
+  ccy,
+  currentOffers,
+  targetOffers,
+  availableBalance,
+}) {
+  const minToLend = Stratege.getMinToLend();
+  const settings = getOfferUpdateSettings();
+  const { levels, toCancel } = planOfferUpdates(currentOffers, targetOffers, {
+    settings,
+    minToLend,
+    availableBalance,
+  });
+
+  const keptCount = levels.reduce((sum, level) => sum + level.kept.length, 0);
+  const freeBefore = Math.floor(Math.max(0, availableBalance));
+  if (toCancel.length === 0 && freeBefore < minToLend) {
+    return; // Nothing to cancel and no free funds to place: keep the queue position
+  }
+
+  let cancelledCount = 0;
+  for (const offer of toCancel) {
+    try {
+      await cancelFundingOffer(offer.id);
+      cancelledCount++;
+    } catch (error) {
+      console.error(
+        `${toTime()}: Failed to cancel funding offer ${offer.id} (${ccy})`,
+        error?.message || error,
+      );
+    }
+  }
+
+  let budget = availableBalance;
+  if (cancelledCount > 0) {
+    await sleep(1000);
+    budget = (await getWallet(ccy)).availableBalance;
+  }
+
+  const submissions = allocateNewOffers(
+    levels,
+    budget,
+    minToLend,
+    settings.maxOffersPerLevel,
+  );
+  let submittedCount = 0;
+  for (const offer of submissions) {
+    try {
+      await submitFundingOffer(offer);
+      submittedCount++;
+      await sleep(500);
+    } catch (error) {
+      console.error(
+        `${toTime()}: Failed to submit funding offer (${ccy})`,
+        error?.message || error,
+      );
+    }
+  }
+
+  console.log(
+    `${toTime()}: [${ccy}] offers kept ${keptCount}, cancelled ${cancelledCount}, submitted ${submittedCount}`,
+  );
+}
+
 async function main({ showDetail = false, ccy = "USD" } = {}) {
   try {
     const wallet = await getWallet(ccy);
@@ -276,11 +517,18 @@ async function main({ showDetail = false, ccy = "USD" } = {}) {
         Math.min(min, Number(offer.rate || Number.POSITIVE_INFINITY)),
       Number.POSITIVE_INFINITY,
     );
+    const spike = await Stratege.getSpikePlan({
+      ccy,
+      balance,
+      totalAvailable: avaliableBalance + currentOfferAmount,
+      lending,
+    });
     const reduceRateFactor = getAutoReduceFactor({
       ccy,
       balance,
       availableBalance: avaliableBalance,
       currentOfferAmount,
+      reservedAmount: spike.amount,
     });
 
     const offers = await getFundingOffers(
@@ -288,22 +536,15 @@ async function main({ showDetail = false, ccy = "USD" } = {}) {
       avaliableBalance,
       currentOfferAmount,
       currentOfferRateMin,
-      { reduceRateFactor },
+      { reduceRateFactor, spike, frr: spike.frr },
     );
-    const hasNoCurrentAndNoTarget =
-      currentOffers.length === 0 && offers.length === 0;
-    const shouldReplaceOffers = !isSameOrNullOfferSet(currentOffers, offers);
 
-    if (hasNoCurrentAndNoTarget) {
-    } else if (shouldReplaceOffers) {
-      // submit funding offer only when target offers differ from current offers
-      await cancelAllFundingOffers(ccy);
-      await sleep(500);
-      await asyncForEach(offers, async (offer) => {
-        try {
-          await submitFundingOffer(offer);
-          await sleep(500);
-        } catch (_) {}
+    if (offers.length > 0) {
+      await syncFundingOffers({
+        ccy,
+        currentOffers,
+        targetOffers: offers,
+        availableBalance: avaliableBalance,
       });
     }
 
@@ -322,6 +563,8 @@ module.exports = main;
 module.exports.getAutoReduceStatus = getAutoReduceStatus;
 module.exports.onNewLendingFilled = onNewLendingFilled;
 module.exports.setManualAutoReducePercent = setManualAutoReducePercent;
+module.exports.planOfferUpdates = planOfferUpdates;
+module.exports.allocateNewOffers = allocateNewOffers;
 
 if (require.main === module) {
   let ccy = "USD";

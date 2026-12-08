@@ -1,5 +1,5 @@
 const { Table } = require("voici.js");
-const Telegram = require("node-telegram-bot-api");
+const { TelegramBotClient } = require("./telegram-client");
 const moment = require("moment-timezone");
 const checkAndSubmitOffer = require("./submit-funding-offer");
 const syncEarning = require("./sync-funding-earning");
@@ -9,7 +9,9 @@ const config = require("./config");
 const db = require("./db");
 const { getTelegramI18n } = require("./i18n/telegram");
 
-const client = new Telegram(config.TELEGRAM_BOT_TOKEN, { polling: true });
+const client = new TelegramBotClient(config.TELEGRAM_BOT_TOKEN, {
+  polling: true,
+});
 const { t, dateLocale: DATE_LOCALE } = getTelegramI18n(
   config.TELEGRAM_LANGUAGE,
 );
@@ -131,7 +133,9 @@ const login = async () => {
     { command: "/submitoffers", description: t("cmdSubmitOffers") },
     { command: "/listoffer", description: t("cmdListOffer") },
     { command: "/historys", description: t("cmdHistorys") },
-  ]);
+  ]).catch((error) => {
+    console.error("[Telegram] Failed to set bot commands:", error.message || error);
+  });
 
   client.onText(/\/summary/, async (msg) => {
     try {
