@@ -65,6 +65,56 @@ function installNonceGenerator() {
 
 installNonceGenerator();
 
+/**
+ * bfx-api-node-rest uses node-fetch@2, which loads whatwg-url@5 -> tr46@0.0.3 ->
+ * the deprecated core `punycode` module (DeprecationWarning DEP0040 on Node 21+).
+ * Point its `node-fetch` at the built-in fetch instead, so that chain is never loaded.
+ * The library only uses fetch(url, { method, headers, body, agent, signal }) and
+ * resp.ok / status / statusText / text(), which the built-in fetch supports.
+ */
+function installNativeFetch() {
+  if (typeof globalThis.fetch !== "function") {
+    return; // Older Node.js: keep node-fetch
+  }
+
+  let fetchPath;
+  try {
+    const restDir = path.dirname(
+      require.resolve("bfx-api-node-rest/package.json"),
+    );
+    fetchPath = require.resolve("node-fetch", { paths: [restDir] });
+  } catch (_error) {
+    return;
+  }
+
+  // node-fetch-only options (agent, timeout, compress, size, follow) are dropped
+  const nativeFetch = (url, options = {}) => {
+    const {
+      agent: _agent,
+      timeout: _timeout,
+      compress: _compress,
+      size: _size,
+      follow: _follow,
+      ...init
+    } = options || {};
+    return globalThis.fetch(url, init);
+  };
+  nativeFetch.default = nativeFetch;
+  nativeFetch.Headers = globalThis.Headers;
+  nativeFetch.Request = globalThis.Request;
+  nativeFetch.Response = globalThis.Response;
+  nativeFetch.isNativeFetchShim = true;
+
+  require.cache[fetchPath] = {
+    id: fetchPath,
+    filename: fetchPath,
+    loaded: true,
+    exports: nativeFetch,
+  };
+}
+
+installNativeFetch();
+
 const { RESTv2 } = require("bfx-api-node-rest");
 const { FundingOffer } = require("bfx-api-node-models");
 
