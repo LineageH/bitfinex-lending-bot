@@ -318,10 +318,11 @@ function planOfferUpdates(
       0,
     );
     const overAmount = keptAmount - level.target;
-    const overLimit = Math.max(
-      level.target * settings.amountTolerance,
-      2 * minToLend,
-    );
+    // The spike offer is resized exactly (it is released to the normal tiers
+    // step by step), normal tiers keep a tolerance to protect queue position
+    const overLimit = level.spike
+      ? minToLend - 1e-8
+      : Math.max(level.target * settings.amountTolerance, 2 * minToLend);
 
     if (
       overAmount > overLimit ||

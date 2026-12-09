@@ -18,6 +18,10 @@ module.exports = {
         FRR_MULTIPLIER: 3, // Spike rate = max(FRR * FRR_MULTIPLIER, MIN_APY)
         MIN_APY: 0.3, // 0.3 = 30%, the lowest APY for the spike offer
         PERIOD: 120, // Lending period of the spike offer (2 ~ 120 days)
+        // When all normal funds are lent, give the spike funds back to the normal offers step by step:
+        RELEASE_STEP_RATIO: 0.25, // 0.25 = release 25% of the reserve per step (0 = never release)
+        RELEASE_INTERVAL_MINUTES: 30, // Normal funds must stay fully lent this long before each step
+        RECOVER_AFTER_HOURS: 24, // Rebuild the full reserve after normal offers stay unfilled this long
       },
     },
   },

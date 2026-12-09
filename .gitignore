@@ -29,3 +29,4 @@ server/test.js
 db.json
 db/*
 !db/.gitkeep
+server/.spike-state.json
