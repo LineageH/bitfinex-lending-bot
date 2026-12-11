@@ -2,6 +2,7 @@ module.exports = {
   SubmitTime: 5, // The time gap to submit the funding offer (in minutes)
   LendingNotifyInterval: 30, // Send a Telegram digest of new / closed lending every N minutes, set 0 to disable (detection itself is real-time)
   TELEGRAM_LANGUAGE: "en", // Telegram message language: en or zh-TW
+  TELEGRAM_IP_FAMILY: "ipv4first", // Telegram connection: ipv4first (IPv4, IPv6 as fallback), ipv4 (IPv4 only) or auto (system default)
   BITFINEX_REQUEST_INTERVAL_MS: 200, // Minimum gap between Bitfinex API requests
   Strategy: {
     // The default strategy is splitByRate, you need to edit the code in server/submit-funding-offer.js to change the strategy

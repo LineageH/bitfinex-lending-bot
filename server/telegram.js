@@ -11,11 +11,15 @@ const { getTelegramI18n } = require("./i18n/telegram");
 
 const client = new TelegramBotClient(config.TELEGRAM_BOT_TOKEN, {
   polling: true,
+  ipFamily: config.TELEGRAM_IP_FAMILY,
 });
 const { t, dateLocale: DATE_LOCALE } = getTelegramI18n(
   config.TELEGRAM_LANGUAGE,
 );
 let configReloadListenerAttached = false;
+
+// Bitfinex reports lent amounts as negative numbers (funding trades), show them as positive
+const formatAmount = (amount) => Math.abs(Number(amount) || 0).toFixed(2);
 
 const toSymbol = (ccy) => (ccy === "USD" ? "USD" : "USDT");
 const getEnabledCurrencies = () => [
@@ -329,7 +333,7 @@ const login = async () => {
           }
 
           const total = offers.reduce(
-            (acc, offer) => acc + Number(offer.amount || 0),
+            (acc, offer) => acc + Math.abs(Number(offer.amount) || 0),
             0,
           );
 
@@ -349,7 +353,7 @@ const login = async () => {
                 const rate = (compoundInterest(offer.rate || 0) * 100).toFixed(
                   2,
                 );
-                return `${index + 1}. ${Number(offer.amount || 0).toFixed(2)} @ ${rate}% for ${offer.period}d`;
+                return `${index + 1}. ${formatAmount(offer.amount)} @ ${rate}% for ${offer.period}d`;
               })
               .join("\n") + "\n";
 
@@ -419,7 +423,7 @@ const login = async () => {
                   2,
                 );
                 const pair = history.positionPair || "-";
-                return `${index + 1}. ${Number(history.amount || 0).toFixed(2)} @ ${apy}% dur. ${formatDuration(history.durationMs)} for ${pair}`;
+                return `${index + 1}. ${formatAmount(history.amount)} @ ${apy}% dur. ${formatDuration(history.durationMs)} for ${pair}`;
               })
               .join("\n") + "\n";
 
@@ -510,7 +514,10 @@ const notifyNewLending = async ({ ccy, loans = [], closedLoans = [] }) => {
   }
 
   const symbol = toSymbol(ccy);
-  const total = loans.reduce((acc, loan) => acc + Number(loan.amount || 0), 0);
+  const total = loans.reduce(
+    (acc, loan) => acc + Math.abs(Number(loan.amount) || 0),
+    0,
+  );
 
   let message = `📊 <b>${t("lendingStatus")}</b>\n`;
 
@@ -540,7 +547,7 @@ const notifyNewLending = async ({ ccy, loans = [], closedLoans = [] }) => {
         .slice(0, 10)
         .map((loan, index) => {
           const rate = (compoundInterest(loan.rate || 0) * 100).toFixed(2);
-          return `${index + 1}. ${Number(loan.amount || 0).toFixed(2)} @ ${rate}% for ${loan.period}d`;
+          return `${index + 1}. ${formatAmount(loan.amount)} @ ${rate}% for ${loan.period}d`;
         })
         .join("\n") + "\n";
 
@@ -560,7 +567,7 @@ const notifyNewLending = async ({ ccy, loans = [], closedLoans = [] }) => {
         .slice(0, 10)
         .map((loan, index) => {
           const rate = (compoundInterest(loan.rate || 0) * 100).toFixed(2);
-          return `${index + 1}. ${Number(loan.amount || 0).toFixed(2)} @ ${rate}% for ${loan.period}d (${t("loanDuration")}: ${formatDuration(loan.durationMs)})`;
+          return `${index + 1}. ${formatAmount(loan.amount)} @ ${rate}% for ${loan.period}d (${t("loanDuration")}: ${formatDuration(loan.durationMs)})`;
         })
         .join("\n") + "\n";
 

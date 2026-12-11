@@ -57,6 +57,8 @@ LEND_USDT=true # Lending USDT [true/false]
 
 Optional: you can also set `TELEGRAM_LANGUAGE` in `server/custom-config.js` (for example `"zh-TW"`).
 
+Optional: `TELEGRAM_IP_FAMILY` (env or `server/custom-config.js`) picks how the bot connects to Telegram: `ipv4first` (default, IPv4 first and IPv6 only as a fallback, avoids timeouts on hosts with broken IPv6), `ipv4` (IPv4 only) or `auto` (system default).
+
 ### Offer strategy notes
 
 - **Keep queue position**: offers are no longer cancelled and re-submitted every cycle. An existing offer is kept while its rate stays within `OfferUpdate.RATE_TOLERANCE` of its tier (same period). Only offers that drift too far, or tiers holding much more than their target, are cancelled; free funds are submitted as new offers.
@@ -105,7 +107,7 @@ pnpm run start
 
 ## Telegram Bot Commands
 
-The Telegram bot uses a small built-in Bot API client (`server/telegram-client.js`, long polling over `fetch`), so no Telegram library is needed. If `TELEGRAM_BOT_TOKEN` is not set, the lending bot still runs and only Telegram is disabled.
+The Telegram bot uses a small built-in Bot API client (`server/telegram-client.js`, long polling over `node:https`, IPv4 first), so no Telegram library is needed. If `TELEGRAM_BOT_TOKEN` is not set, the lending bot still runs and only Telegram is disabled.
 
 Telegram messages now support English and Traditional Chinese. Set `TELEGRAM_LANGUAGE` to `en` or `zh-TW`.
 

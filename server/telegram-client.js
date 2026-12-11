@@ -1,6 +1,10 @@
 const { EventEmitter } = require("events");
+const dns = require("dns");
+const https = require("https");
 
 const API_BASE = "https://api.telegram.org";
+const IP_FAMILY_MODES = ["ipv4first", "ipv4", "auto"];
+const DEFAULT_REQUEST_TIMEOUT_MS = 75000;
 
 class TelegramApiError extends Error {
   constructor(method, status, body) {
@@ -17,8 +21,102 @@ class TelegramApiError extends Error {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function normalizeIpFamily(value) {
+  const mode = String(value || "ipv4first").toLowerCase();
+  return IP_FAMILY_MODES.includes(mode) ? mode : "ipv4first";
+}
+
 /**
- * Minimal Telegram Bot API client built on the global fetch (Node.js 18+).
+ * dns.lookup replacement used by the Telegram connection.
+ * - "ipv4first": IPv4 addresses are tried first, IPv6 only as a fallback
+ *   (Node tries the addresses in this order, see net autoSelectFamily).
+ * - "ipv4": IPv4 only.
+ */
+function createLookup(mode) {
+  return function lookup(hostname, options, callback) {
+    if (typeof options === "function") {
+      callback = options;
+      options = {};
+    }
+    const opts = typeof options === "number" ? { family: options } : { ...options };
+    const wantAll = opts.all === true;
+    const family = mode === "ipv4" ? 4 : opts.family || 0;
+
+    dns.lookup(hostname, { ...opts, family, all: true }, (error, addresses) => {
+      if (error) return callback(error);
+      const list = (addresses || [])
+        .filter((a) => mode !== "ipv4" || a.family === 4)
+        .sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1));
+      if (list.length === 0) {
+        const notFound = new Error(`No IPv4 address found for ${hostname}`);
+        notFound.code = "ENOTFOUND";
+        return callback(notFound);
+      }
+      if (wantAll) return callback(null, list);
+      return callback(null, list[0].address, list[0].family);
+    });
+  };
+}
+
+/**
+ * Small fetch-like helper on node:https, so the address family can be chosen
+ * (the global fetch has no such option without the undici package).
+ * Returns { ok, status, json() } which is all TelegramBotClient needs.
+ */
+function createHttpsFetch(mode, { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS } = {}) {
+  const agent = new https.Agent({ keepAlive: true, lookup: createLookup(mode) });
+
+  const fetchFn = (url, { method = "GET", headers = {}, body, signal } = {}) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason || new Error("The operation was aborted"));
+        return;
+      }
+      const payload = body == null ? null : Buffer.from(String(body));
+      const req = https.request(
+        url,
+        {
+          method,
+          agent,
+          signal,
+          headers: {
+            ...headers,
+            ...(payload ? { "Content-Length": payload.length } : {}),
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("error", reject);
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            resolve({
+              ok: res.statusCode >= 200 && res.statusCode < 300,
+              status: res.statusCode,
+              json: async () => JSON.parse(text),
+              text: async () => text,
+            });
+          });
+        },
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`Telegram request timed out after ${timeoutMs} ms`));
+      });
+      req.on("error", reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+
+  fetchFn.agent = agent;
+  fetchFn.ipFamily = mode;
+  return fetchFn;
+}
+
+/**
+ * Minimal Telegram Bot API client (Node.js 18+).
+ * By default it connects over IPv4 first (ipFamily "ipv4first"), which avoids
+ * hangs on hosts where IPv6 to api.telegram.org is broken. "ipv4" forces IPv4,
+ * "auto" uses the global fetch with the system default.
  * Covers what this bot needs and mirrors the node-telegram-bot-api calls it used:
  *   new TelegramBotClient(token, { polling: true })
  *   client.onText(regex, (msg, match) => {})
@@ -33,7 +131,8 @@ class TelegramBotClient extends EventEmitter {
       polling = false,
       pollingTimeoutSec = 30,
       apiBase = API_BASE,
-      fetchImpl = globalThis.fetch,
+      ipFamily = "ipv4first",
+      fetchImpl,
       minBackoffMs = 1000,
       maxBackoffMs = 60000,
       maxRetries = 3,
@@ -44,7 +143,14 @@ class TelegramBotClient extends EventEmitter {
     this.token = token;
     this.pollingTimeoutSec = pollingTimeoutSec;
     this.apiBase = apiBase.replace(/\/+$/, "");
-    this.fetchImpl = fetchImpl;
+    this.ipFamily = normalizeIpFamily(ipFamily);
+    if (fetchImpl) {
+      this.fetchImpl = fetchImpl;
+    } else if (this.ipFamily === "auto") {
+      this.fetchImpl = globalThis.fetch;
+    } else {
+      this.fetchImpl = createHttpsFetch(this.ipFamily);
+    }
     this.minBackoffMs = minBackoffMs;
     this.maxBackoffMs = maxBackoffMs;
     this.maxRetries = maxRetries;
@@ -239,4 +345,9 @@ class TelegramBotClient extends EventEmitter {
   }
 }
 
-module.exports = { TelegramBotClient, TelegramApiError };
+module.exports = {
+  TelegramBotClient,
+  TelegramApiError,
+  createHttpsFetch,
+  createLookup,
+};

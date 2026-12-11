@@ -12,6 +12,7 @@ const config = {
   TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN,
   TELEGRAM_CHAT_ID: process.env.TELEGRAM_CHAT_ID,
   TELEGRAM_LANGUAGE: process.env.TELEGRAM_LANGUAGE || "en",
+  TELEGRAM_IP_FAMILY: process.env.TELEGRAM_IP_FAMILY || "ipv4first",
   LEND: {
     USD: process.env.LEND_USD === "true",
     USDT: process.env.LEND_USDT === "true",
@@ -120,6 +121,8 @@ function applyCustomConfig(nextCustomConfig = {}) {
   config.TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
   config.TELEGRAM_LANGUAGE =
     process.env.TELEGRAM_LANGUAGE || config.TELEGRAM_LANGUAGE || "en";
+  config.TELEGRAM_IP_FAMILY =
+    process.env.TELEGRAM_IP_FAMILY || config.TELEGRAM_IP_FAMILY || "ipv4first";
   config.LEND = {
     USD: process.env.LEND_USD === "true",
     USDT: process.env.LEND_USDT === "true",
